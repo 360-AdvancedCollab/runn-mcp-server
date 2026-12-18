@@ -37,6 +37,16 @@ Tools:
   - list_people_by_manager(manager_id, include_archived=False)
   - list_rate_cards(params=None, paginate=True, limit=200)
   - list_rate_cards_by_project(project_id)
+  - list_holidays(person_id=None, start=None, end=None, modified_after=None, ...)
+  - list_leave(person_id=None, start=None, end=None, modified_after=None, ...)
+  - get_leave(time_off_id)
+  - create_leave(person_id, start_date, end_date, note=None, minutes_per_day=None)   [write]
+  - create_leave_bulk(time_offs)                                                     [write]
+  - delete_leave(time_off_id)                                                        [write]
+  - delete_leave_bulk(time_off_ids)                                                  [write]
+  - list_rostered_off(person_id=None, start=None, end=None, modified_after=None, ...)
+  - delete_rostered_off(time_off_id)                                                 [write]
+  - list_time_offs_by_person(person_id, start=None, end=None)
   - runn_request(method, path, params=None, json_body=None, paginate=False, limit=200)
       calls any Runn API endpoint (optionally paginated for list endpoints)
 
@@ -649,6 +659,207 @@ def list_rate_cards_by_project(project_id: int, api_key: Optional[str] = None) -
     client = get_client(api_key)
     rate_cards = _list_endpoint(client, "/rate-cards", paginate=True)
     return [rc for rc in rate_cards if project_id in (rc.get("projectIds") or [])]
+
+
+# ---------------------------------------------------------------------------
+# Time offs (/time-offs/holidays, /time-offs/leave, /time-offs/rostered-off)
+# ---------------------------------------------------------------------------
+
+_TIME_OFF_PATHS = {
+    "holiday": "/time-offs/holidays/",
+    "leave": "/time-offs/leave/",
+    "rostered_off": "/time-offs/rostered-off/",
+}
+
+
+def _time_off_params(
+    person_id: Optional[int],
+    modified_after: Optional[str],
+    sort_by: str,
+    order: Optional[str],
+    extra: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    # sortBy is required by the API on all time-off list endpoints.
+    params: Dict[str, object] = {"sortBy": sort_by}
+    if order:
+        params["order"] = order
+    if person_id is not None:
+        params["personId"] = person_id
+    if modified_after:
+        params["modifiedAfter"] = modified_after
+    if extra:
+        params.update({k: v for k, v in extra.items() if v is not None})
+    return params
+
+
+def _filter_time_offs_by_range(
+    time_offs: List[Dict[str, object]], start: Optional[str], end: Optional[str]
+) -> List[Dict[str, object]]:
+    start_date = _to_date(start)
+    end_date = _to_date(end)
+    if not start_date and not end_date:
+        return time_offs
+    return [
+        t
+        for t in time_offs
+        if _range_overlaps(_to_date(t.get("startDate")), _to_date(t.get("endDate")), start_date, end_date)
+    ]
+
+
+@mcp.tool()
+def list_holidays(
+    person_id: Optional[int] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    modified_after: Optional[str] = None,
+    sort_by: str = "id",
+    order: Optional[str] = None,
+    paginate: bool = True,
+    limit: int = 200,
+    api_key: Optional[str] = None,
+) -> object:
+    """List holiday time offs (GET /time-offs/holidays/).
+
+    start/end (YYYY-MM-DD) keep time offs overlapping that range; the API has no
+    date filter for holidays, so this is applied after fetching.
+    """
+    client = get_client(api_key)
+    params = _time_off_params(person_id, modified_after, sort_by, order)
+    rows = _list_endpoint(client, _TIME_OFF_PATHS["holiday"], params=params, paginate=paginate, limit=limit)
+    return _filter_time_offs_by_range(rows, start, end)
+
+
+@mcp.tool()
+def list_leave(
+    person_id: Optional[int] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    modified_after: Optional[str] = None,
+    sort_by: str = "id",
+    order: Optional[str] = None,
+    paginate: bool = True,
+    limit: int = 200,
+    api_key: Optional[str] = None,
+) -> object:
+    """List leave time offs (GET /time-offs/leave/).
+
+    start/end (YYYY-MM-DD) are passed to the API as startDate/endDate filters.
+    """
+    client = get_client(api_key)
+    params = _time_off_params(
+        person_id, modified_after, sort_by, order, extra={"startDate": start, "endDate": end}
+    )
+    return _list_endpoint(client, _TIME_OFF_PATHS["leave"], params=params, paginate=paginate, limit=limit)
+
+
+@mcp.tool()
+def get_leave(time_off_id: int, api_key: Optional[str] = None) -> object:
+    """Show a single leave time off (GET /time-offs/leave/{timeOffId}/)."""
+    client = get_client(api_key)
+    return client.request("GET", f"/time-offs/leave/{time_off_id}/")
+
+
+@mcp.tool()
+def create_leave(
+    person_id: int,
+    start_date: str,
+    end_date: str,
+    note: Optional[str] = None,
+    minutes_per_day: Optional[int] = None,
+    api_key: Optional[str] = None,
+) -> object:
+    """Create a leave time off (POST /time-offs/leave/). WRITES to Runn.
+
+    Overlapping leave is merged automatically by Runn. Omit minutes_per_day for
+    full days; if given (min 15) it must match any overlapping leave or the call fails.
+    """
+    client = get_client(api_key)
+    body: Dict[str, object] = {"personId": person_id, "startDate": start_date, "endDate": end_date}
+    if note is not None:
+        body["note"] = note
+    if minutes_per_day is not None:
+        body["minutesPerDay"] = minutes_per_day
+    return client.request("POST", _TIME_OFF_PATHS["leave"], json_body=body)
+
+
+@mcp.tool()
+def create_leave_bulk(time_offs: List[Dict[str, object]], api_key: Optional[str] = None) -> object:
+    """Create up to 100 leave time offs (POST /time-offs/leave/bulk/). WRITES to Runn.
+
+    Each item: {personId, startDate, endDate, note?, minutesPerDay?}.
+    """
+    if not 1 <= len(time_offs) <= 100:
+        raise ValueError("time_offs must contain between 1 and 100 items.")
+    client = get_client(api_key)
+    return client.request("POST", "/time-offs/leave/bulk/", json_body={"time_offs": time_offs})
+
+
+@mcp.tool()
+def delete_leave(time_off_id: int, api_key: Optional[str] = None) -> object:
+    """Delete a leave time off (DELETE /time-offs/leave/{timeOffId}/). WRITES to Runn."""
+    client = get_client(api_key)
+    return client.request("DELETE", f"/time-offs/leave/{time_off_id}/")
+
+
+@mcp.tool()
+def delete_leave_bulk(time_off_ids: List[int], api_key: Optional[str] = None) -> object:
+    """Delete up to 100 leave time offs (DELETE /time-offs/leave/bulk/). WRITES to Runn."""
+    if not 1 <= len(time_off_ids) <= 100:
+        raise ValueError("time_off_ids must contain between 1 and 100 ids.")
+    client = get_client(api_key)
+    return client.request("DELETE", "/time-offs/leave/bulk/", json_body={"timeOffIds": time_off_ids})
+
+
+@mcp.tool()
+def list_rostered_off(
+    person_id: Optional[int] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    modified_after: Optional[str] = None,
+    sort_by: str = "id",
+    order: Optional[str] = None,
+    paginate: bool = True,
+    limit: int = 200,
+    api_key: Optional[str] = None,
+) -> object:
+    """List rostered time offs (GET /time-offs/rostered-off/).
+
+    start/end (YYYY-MM-DD) keep time offs overlapping that range; the API has no
+    date filter for rostered-off, so this is applied after fetching.
+    """
+    client = get_client(api_key)
+    params = _time_off_params(person_id, modified_after, sort_by, order)
+    rows = _list_endpoint(client, _TIME_OFF_PATHS["rostered_off"], params=params, paginate=paginate, limit=limit)
+    return _filter_time_offs_by_range(rows, start, end)
+
+
+@mcp.tool()
+def delete_rostered_off(time_off_id: int, api_key: Optional[str] = None) -> object:
+    """Delete a rostered time off (DELETE /time-offs/rostered-off/{timeOffId}). WRITES to Runn."""
+    client = get_client(api_key)
+    # Spec defines this path without a trailing slash, unlike the leave endpoints.
+    return client.request("DELETE", f"/time-offs/rostered-off/{time_off_id}")
+
+
+@mcp.tool()
+def list_time_offs_by_person(
+    person_id: int,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> List[Dict[str, object]]:
+    """All time offs (holiday, leave, rostered_off) for a person, each tagged with `type`,
+    sorted by startDate. start/end (YYYY-MM-DD) keep time offs overlapping that range.
+    """
+    client = get_client(api_key)
+    results: List[Dict[str, object]] = []
+    for kind, path in _TIME_OFF_PATHS.items():
+        params = _time_off_params(person_id, None, "id", None)
+        rows = _list_endpoint(client, path, params=params, paginate=True)
+        for row in _filter_time_offs_by_range(rows, start, end):
+            results.append({**row, "type": kind})
+    results.sort(key=lambda t: (str(t.get("startDate") or ""), t.get("id") or 0))
+    return results
 
 
 @mcp.tool()
