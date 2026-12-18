@@ -213,6 +213,16 @@ docker run --rm -e RUNN_API_KEY=LIVE_... -p 8000:8000 ghcr.io/gemini2026/runn-mc
 - `list_people_by_manager` — people managed by a manager id.
 - `list_rate_cards` — list rate cards (raw API objects).
 - `list_rate_cards_by_project` — rate cards that include a project.
+- `list_holidays` — holiday time offs (filter by person, date range, modifiedAfter).
+- `list_leave` — leave time offs (filter by person, date range, modifiedAfter).
+- `get_leave` — a single leave time off by id.
+- `create_leave` — create a leave time off (**writes**; overlapping leave is auto-merged).
+- `create_leave_bulk` — create up to 100 leave time offs (**writes**).
+- `delete_leave` — delete a leave time off (**writes**).
+- `delete_leave_bulk` — delete up to 100 leave time offs (**writes**).
+- `list_rostered_off` — rostered time offs (filter by person, date range, modifiedAfter).
+- `delete_rostered_off` — delete a rostered time off (**writes**).
+- `list_time_offs_by_person` — holidays, leave and rostered-off for one person, tagged by `type`.
 - `runn_request` — call any Runn API endpoint (GET/POST/PATCH/PUT/DELETE).
 
 Pagination for list endpoints:
